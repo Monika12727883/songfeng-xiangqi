@@ -97,6 +97,14 @@ textarea{font:14px/1.55 monospace;resize:vertical}
 #feedback{color:var(--gold);font-size:.92rem;overflow-wrap:anywhere}
 #feedback:empty{display:none}
 #analysis{white-space:pre-wrap;overflow-wrap:anywhere}
+.pilotCard{border:1px solid #e7ba7952;background:#ffffff06;border-radius:12px;padding:14px 16px;margin:0 0 14px}
+.pilotCard strong{color:var(--gold);font-size:1.08rem}
+.pilotCard p{margin:6px 0;line-height:1.55;overflow-wrap:anywhere}
+.pilotCard small{color:var(--muted);font-size:.86rem}
+.pilotCard .duo{gap:8px}
+#pilotError{color:#ffbc9a}
+#pilotError:empty{display:none}
+dialog{max-height:92svh;overflow:auto}
 @media(max-height:790px) and (min-width:901px){
  header{height:62px}main{min-height:calc(100svh - 62px);--w:max(500px,min(56vw,calc(90svh - 94px)));padding:16px 2vw 25px}aside{gap:12px}
  .match{padding:16px 20px}.players{margin:16px 0 6px}.players b{width:46px;height:46px;font-size:27px}.status{margin:7px 0 12px}.assistant{padding:12px 20px}.empty i{display:none}
@@ -436,6 +444,8 @@ document.querySelectorAll('[data-i]').forEach(el=>el.innerHTML=icon(el.dataset.i
 let g=initial(),mode='local',room=null,token='',selected=-1,flipped=false,choices=legal(g)
 let timer,notice,waiting=false,busy=false,failed=false,offline=false,analysis='',epoch=0,controller
 let config={url:'https://api.deepseek.com/chat/completions',model:'deepseek-flash',key:''}
+let pilot=null,pilotError='',returnToAssistant=false
+const needsKey=()=>!config.key&&new URL(config.url).hostname==='api.deepseek.com'
 const dlg=$('dialog')
 function toast(msg){
  if(dlg.open){$('feedback').textContent=msg;return}
@@ -451,7 +461,7 @@ const duo=(a,b)=>'<div class="duo">'+a+b+'</div>'
 const label=s=>cn(s)+'方'
 const isAI=()=>mode==='bot'||mode==='model'
 function canPlay(){
- return !busy&&!waiting&&!g.result&&(!room||(room.ready&&!room.offer&&room.seat===g.turn))&&(!isAI()||g.turn==='red')
+ return !pilot&&!busy&&!waiting&&!g.result&&(!room||(room.ready&&!room.offer&&room.seat===g.turn))&&(!isAI()||g.turn==='red')
 }
 function grid(){
  let lines='',ticks='',numbers=''
@@ -527,7 +537,8 @@ function render(){
  }
  list.innerHTML=html||'<div class="empty"><i>'+icon('empty')+'</i>落子后，这里会记录棋谱</div>'
  list.scrollTop=list.scrollHeight
- $('assistantHint').textContent=analysis||'导出局面 · 分析着法'
+ $('assistantHint').textContent=(!room&&analysis)||'导出局面 · 分析着法'
+ if(dlg.open&&$('pilotCard'))refreshAssistant()
 }
 function update(game){
  controller?.abort();epoch++;g=game;selected=-1;choices=legal(g);failed=false;waiting=false;analysis='';render()
@@ -549,6 +560,7 @@ async function copy(value){
  }
 }
 function switchMode(next){
+ stopPilot();pilotError=''
  channel?.close();channel=null;clearTimeout(timer);room=null;offline=busy=false;flipped=false;mode=next;token=''
  history.replaceState(null,'',location.href.split('#')[0])
  dlg.close();initGrid();update(initial())
@@ -609,7 +621,13 @@ function connectRoom(code,host){
   })
  })
  client.on('error',()=>{})
- client.on('close',()=>{active.delete(client);live=active.size>0;if(!closed&&room?.id===code)render()})
+ client.on('close',()=>{
+  active.delete(client);live=active.size>0
+  if(!closed&&room?.id===code){
+   if(!live)stopPilot('网络中断，请重连后开启')
+   render()
+  }
+ })
  client.on('message',async(name,payload)=>{
   if(closed||name!==incoming||payload.length<28||payload.length>500000)return
   try{
@@ -726,10 +744,14 @@ function schedule(){
  clearTimeout(timer)
  if(room)timer=setTimeout(()=>online('poll'),document.hidden?6500:1800)
 }
-async function online(action,move){
+async function online(action,move,automatic=false){
  if(!room||busy)return
  const current=room,changing=action!=='poll'
- if(changing){busy=true;dlg.close()}
+ if(changing){
+  if(!automatic&&pilot)stopPilot()
+  busy=true
+  if(!automatic)dlg.close()
+ }
  try{
   const result=await request({action,id:current.id,rev:current.rev,token,move})
   if(room?.id!==current.id)return
@@ -737,23 +759,28 @@ async function online(action,move){
   if(!result.same&&result.rev>room.rev){
    const old=room
    room=result
+   if(room.game.result){stopPilot();pilotError=''}
+   else if(room.offer||room.game.history.length<old.game.history.length)stopPilot('对局有变动，请确认后重新开启')
    if(!old.ready&&room.ready&&$('link'))dlg.close()
    if(changing)busy=false
-   if(old.game.history.length!==room.game.history.length||!!old.game.result!==!!room.game.result)update(room.game)
+   if(old.game.history.length!==room.game.history.length||!!old.game.result!==!!room.game.result||old.game.history.at(-1)?.position!==room.game.history.at(-1)?.position)update(room.game)
    else render()
   }else if(wasOffline)render()
  }catch(e){
   if(room?.id!==current.id)return
+  if(pilot)stopPilot(changing?'未能确认落子，请先核对棋盘':'网络中断，请重连后开启')
   if(changing)toast(e.message)
   else if(e.message.includes('过期')||e.message.includes('原来')){
    switchMode('local');toast(e.message)
   }else if(!offline){offline=true;render()}
  }finally{
   if(changing)busy=false
-  if(room?.id===current.id)schedule()
+  if(room?.id===current.id){schedule();runPilot()}
  }
 }
-function settings(){
+function settings(fromAssistant=false){
+ returnToAssistant=fromAssistant
+ if(pilot)stopPilot('修改配置后请重新开启')
  modal('模型设置','<p>支持 DeepSeek 和兼容 Chat Completions 的接口。密钥仅保留在当前页面内存中，刷新后清除。</p><label>完整接口地址<input id="endpoint" type="url" autocomplete="off"></label><label>模型名称<input id="modelName"></label><label>API 密钥<input type="password" id="secret" autocomplete="off" placeholder="本地免密接口可留空"></label><p>浏览器会把密钥和棋局直接发给所填地址。请确认地址可信、支持跨域请求，调用可能产生费用。</p>'+duo(btn('clear','恢复默认'),btn('save','应用设置','main')))
  $('endpoint').value=config.url;$('modelName').value=config.model;$('secret').value=config.key
  $('endpoint').oninput=()=>{$('secret').value=''}
@@ -765,7 +792,9 @@ function saveConfig(){
  const model=$('modelName').value.trim()
  if(!model)return toast('请输入模型名称')
  config={url:endpoint.href,model,key:$('secret').value.trim()}
- dlg.close();toast('设置已应用于当前页面')
+ if(returnToAssistant)assistant()
+ else dlg.close()
+ toast('设置已应用于当前页面')
 }
 async function ask(){
  if(!config.key&&new URL(config.url).hostname==='api.deepseek.com')throw Error('请先在模型设置中填写 DeepSeek 密钥')
@@ -774,9 +803,17 @@ async function ask(){
  const ctrl=controller
  const timeout=setTimeout(()=>ctrl.abort(),60000)
  try{
+  const body={model:config.model,messages:[{role:'user',content:prompt(g)}],stream:false}
+  if(new URL(config.url).hostname==='api.deepseek.com'){
+   body.response_format={type:'json_object'}
+   body.thinking={type:'disabled'}
+  }
   const res=await fetch(config.url,{method:'POST',credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',signal:ctrl.signal,
    headers:{'Content-Type':'application/json',...(config.key?{Authorization:'Bearer '+config.key}:{})},
-   body:JSON.stringify({model:config.model,messages:[{role:'user',content:prompt(g)}],stream:false})})
+   body:JSON.stringify(body)})
+  if(res.status===401)throw Error('API 密钥无效，请检查模型设置')
+  if(res.status===402)throw Error('模型账户余额不足')
+  if(res.status===429)throw Error('模型请求过于频繁，请稍后再试')
   if(!res.ok)throw Error('模型接口返回 '+res.status+'，请检查设置或额度')
   const data=await res.json()
   return parseMove(g,data.choices?.[0]?.message?.content||'')
@@ -784,7 +821,7 @@ async function ask(){
   if(ctrl.signal.aborted)throw Error('请求超时或已取消')
   if(e instanceof TypeError)throw Error('连接失败，请检查网络及跨域设置，或使用复制棋局')
   throw e
- }finally{clearTimeout(timeout)}
+ }finally{clearTimeout(timeout);if(controller===ctrl)controller=null}
 }
 async function reply(){
  const version=epoch
@@ -801,18 +838,68 @@ async function reply(){
   waiting=false;failed=true;render();toast(e.message)
  }
 }
-function assistant(){
- const active=!g.result&&!waiting
- modal('模型助手','<p id="analysis"></p><p>棋局包含 FEN、棋子坐标、轮次、完整棋谱和合法着法。可复制给任意文本模型。</p>'+
- '<textarea readonly id="data" rows="4" aria-label="棋局 JSON"></textarea>'+
- duo(btn('copy','复制棋局'),btn('download','下载 JSON'))+
- (active?btn('analyze','请模型分析','main')+btn('manual','输入模型着法'):'')+btn('settings','模型设置'))
+function stopPilot(message=''){
+ if(!pilot)return
+ pilot=null
+ controller?.abort()
+ pilotError=message
+ render()
+ if(message)toast(message)
+}
+function startPilot(){
+ if(!room||g.result||room.offer||busy||offline||pilot)return toast('请等待好友对局就绪')
+ if(needsKey())return settings(true)
+ controller?.abort()
+ pilot={id:room.id,seat:room.seat,thinking:false,sending:false}
+ pilotError='';selected=-1
+ dlg.close();render();runPilot()
+}
+async function runPilot(){
+ const job=pilot
+ if(!job||job.thinking||job.sending||busy||offline||!room?.ready||room.offer||room.id!==job.id||g.result||room.seat!==job.seat||g.turn!==job.seat)return
+ const rev=room.rev,version=epoch,board=g
+ job.thinking=true;render()
+ try{
+  const answer=await ask()
+  if(job!==pilot)return
+  if(offline||busy||room?.id!==job.id||room.rev!==rev||room.seat!==job.seat||!room.ready||room.offer||g!==board||epoch!==version||g.result||g.turn!==job.seat||!choices.includes(answer.move)){
+   stopPilot('局面已改变，未提交旧着法');return
+  }
+  job.sending=true;render()
+  await online('move',answer.move,true)
+  if(job!==pilot)return
+  if(room.rev===rev){stopPilot('未确认落子，请检查当前局面');return}
+  const entry=g.history[board.history.length]
+  if(entry?.move===answer.move)analysis=entry.text+(answer.reason?'　'+answer.reason:'')
+ }catch(e){
+  if(job===pilot)stopPilot(e.message)
+ }finally{
+  if(job===pilot){job.thinking=job.sending=false;render();if(room.rev!==rev)runPilot()}
+ }
+}
+function refreshAssistant(){
+ const card=$('pilotCard')
+ const available=room&&!g.result&&!room.offer&&!offline
+ const detail=!room?'进入好友房间后，可让模型替你自动走棋。':g.result?'本局已结束，下一局可重新开启。':room.offer?'请先处理对局请求。':offline?'网络重连后可以开启。':'你执'+cn(room.seat)+'。开启后，每次轮到你时自动调用一次模型并落子。'
+ card.innerHTML='<strong>模型代打</strong><p>'+detail+'</p><small id="apiLabel"></small><p id="pilotError"></p>'+
+  (pilot?btn('takeover','手动接管','main'):needsKey()?btn('pilotSettings','配置 API','main'):duo(btn('pilotSettings','配置 API'),available?btn('pilotStart','开启代打','main'):''))+
+  (available&&!pilot?'<p><small>请与好友约定使用模型。每步可能计费，刷新后自动关闭。</small></p>':'')
+ $('apiLabel').textContent=config.model+' · '+(needsKey()?'待配置密钥':new URL(config.url).hostname)
+ $('pilotError').textContent=pilotError
  $('analysis').textContent=analysis
  $('data').value=JSON.stringify(describe(g),null,2)
+ $('assistActions').hidden=!!(g.result||waiting||pilot)
+}
+function assistant(){
+ modal('模型助手','<section class="pilotCard" id="pilotCard"></section><p id="analysis"></p><p>棋局包含 FEN、棋子坐标、轮次、完整棋谱和合法着法。可复制给任意文本模型。</p>'+
+ '<textarea readonly id="data" rows="4" aria-label="棋局 JSON"></textarea>'+
+ duo(btn('copy','复制棋局'),btn('download','下载 JSON'))+
+ '<div id="assistActions">'+btn('analyze','请模型分析')+btn('manual','输入模型着法')+'</div>')
+ refreshAssistant()
 }
 async function analyze(){
  const version=epoch
- if(waiting||g.result)return
+ if(waiting||g.result||pilot)return
  const button=document.querySelector('[data-do="analyze"]')
  button.disabled=true;button.textContent='正在分析…'
  try{
@@ -832,7 +919,8 @@ function download(){
 const actions={
  close:()=>dlg.close(),
  help:()=>modal('玩法说明','<p>点击自己的棋子，再点绿色落点或圈出的敌方棋子。红方先行，虚线圈标记上一步落点。</p><p>车走直线，马走日且不能蹩腿，炮隔一子吃子。象不过河，士和将帅不出九宫。兵卒过河后能左右走，不能后退。将帅不能照面。</p><p>无合法着法判负。休闲规则下，三次重复、连续 120 步没有吃子或达到 1000 步判和，不另判长将长捉。</p><p>联机时房主需保持页面打开，断线可在原浏览器重新打开房间链接。好友对局的悔棋、和棋和再来一局需对方同意。请只把链接分享给对手，保留原浏览器数据以便重连。</p>'+btn('close','知道了','main')),
- settings,save:saveConfig,clear:()=>{config={url:'https://api.deepseek.com/chat/completions',model:'deepseek-flash',key:''};settings()},
+ settings,save:saveConfig,clear:()=>{config={url:'https://api.deepseek.com/chat/completions',model:'deepseek-flash',key:''};settings(returnToAssistant)},
+ pilotSettings:()=>settings(true),pilotStart:startPilot,takeover:()=>{const sent=pilot?.sending;stopPilot();dlg.close();if(sent)toast('已提交的着法仍会生效')},
  copy:()=>copy(prompt(g)),assistant,analyze,download,
  manual:()=>modal('输入模型着法','<p>输入四字符坐标或模型返回的 JSON。红方左下角为 a0，右上角为 i9。</p><textarea id="manual" placeholder="例如 h2e2"></textarea>'+btn('apply','校验并落子','main')),
  apply:()=>{
