@@ -559,14 +559,17 @@ function confirmAction(title,message,action,text){
 const randomToken=()=>Array.from(crypto.getRandomValues(new Uint8Array(24)),v=>v.toString(16).padStart(2,'0')).join('')
 const publicBase='https://monika12727883.github.io/songfeng-xiangqi/'
 const relays=['wss://broker.emqx.io:8084/mqtt','wss://broker.hivemq.com:8884/mqtt']
-const validId=/^[01][a-f0-9]{32}\.[a-f0-9]{32}$/
+const validId=/^[012][a-f0-9]{32}\.[a-f0-9]{32}$/
 const randomHex=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),x=>x.toString(16).padStart(2,'0')).join('')
 const enc=new TextEncoder(), dec=new TextDecoder()
 function connectRoom(code,host){
  const [channel,secret]=code.split('.')
  const topic='songfeng/v1/'+channel
  const key=crypto.subtle.importKey('raw',Uint8Array.from(secret.match(/../g),h=>parseInt(h,16)),'AES-GCM',false,['encrypt','decrypt'])
- const client=mqtt.connect(relays[Number(code[0])],{clientId:'sf'+randomHex().slice(0,20),clean:true,connectTimeout:9000,reconnectPeriod:2000,keepalive:30,queueQoSZero:false,resubscribe:false})
+ const urls=code[0]==='2'?relays:[relays[Number(code[0])]]
+ const clients=urls.map(url=>mqtt.connect(url,{clientId:'sf'+randomHex().slice(0,20),clean:true,connectTimeout:9000,reconnectPeriod:3000,keepalive:30,queueQoSZero:false,resubscribe:false}))
+ const active=new Set(),seen=new Map()
+ let preferred=null
  let live=false,closed=false,lastSeen=0
  const callbacks=new Map()
  const incoming=topic+(host?'/request':'/reply')
@@ -581,28 +584,32 @@ function connectRoom(code,host){
    return true
   }
  }
- async function send(obj){
+ async function send(obj,route){
   if(!live||closed)return
   const iv=crypto.getRandomValues(new Uint8Array(12))
   const data=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:enc.encode(outgoing)},await key,enc.encode(JSON.stringify(obj)))
   const bytes=new Uint8Array(12+data.byteLength)
   bytes.set(iv);bytes.set(new Uint8Array(data),12)
-  if(live&&!closed)client.publish(outgoing,bytes,{qos:0,retain:false})
+  if(live&&!closed){
+   if(active.has(route))route.publish(outgoing,bytes,{qos:0,retain:false})
+   else for(const client of active)client.publish(outgoing,bytes,{qos:0,retain:false})
+  }
  }
  const process=async data=>{
   const result=await handle(store,{...data,id:store.get().id})
   if(result.id)result.id=code
   return result
  }
+ for(const client of clients){
  client.on('connect',()=>{
   client.subscribe(incoming,{qos:0},(err,ack)=>{
    if(err||ack?.[0]?.qos===128||closed)return
-   live=true
+   active.add(client);live=true
    if(room?.id===code)render()
   })
  })
  client.on('error',()=>{})
- client.on('close',()=>{live=false;if(!closed&&room?.id===code)render()})
+ client.on('close',()=>{active.delete(client);live=active.size>0;if(!closed&&room?.id===code)render()})
  client.on('message',async(name,payload)=>{
   if(closed||name!==incoming||payload.length<28||payload.length>500000)return
   try{
@@ -611,11 +618,15 @@ function connectRoom(code,host){
    if(closed||typeof seq!=='string'||seq.length!==32)return
    if(host){
     if(!data||data.action==='create'||data.token===store.get().red)return
-    let result
-    try{result=await process(data)}
-    catch(e){await send({seq,error:e.message});return}
+    // If an acknowledgement is lost, a retry must not execute the action twice.
+    if(!seen.has(seq)){
+     if(seen.size>=32)seen.delete(seen.keys().next().value)
+     seen.set(seq,process(data).then(result=>({seq,data:result}),e=>({seq,error:e.message})))
+    }
+    const response=await seen.get(seq)
+    if(response.error){await send(response,client);return}
     lastSeen=Date.now()
-    await send({seq,data:result})
+    await send(response,client)
     if(room?.id===code&&!busy&&room.rev!==store.get().rev)online('poll')
    }else{
     const done=callbacks.get(seq)
@@ -625,10 +636,11 @@ function connectRoom(code,host){
      if(data?.id!==code||data.seat!=='black'||!Number.isSafeInteger(data.rev)||!Array.isArray(data.game?.board)||data.game.board.length!==90||data.game.board.some(p=>typeof p!=='string'||(p!==''&&!Object.hasOwn(names,p))))return
      if(!Array.isArray(data.game.history)||data.game.history.length>1000||data.game.history.some(h=>typeof h?.text!=='string'||h.text.length>12||/[<>&]/.test(h.text)||typeof h.move!=='string'||!(/^[a-i][0-9][a-i][0-9]$/).test(h.move)))return
     }
-    lastSeen=Date.now();done(null,data)
+    preferred=client;lastSeen=Date.now();done(null,data)
    }
   }catch{}
  })
+ }
  async function waitReady(){
   const until=Date.now()+12000
   while(!live&&!closed&&Date.now()<until)await new Promise(r=>setTimeout(r,100))
@@ -647,17 +659,17 @@ function connectRoom(code,host){
    const retry=setInterval(()=>send({seq,data}).catch(done),2100)
    const timer=setTimeout(()=>done(Error('房主暂未响应。请确认房主仍在房间内。')),data.action==='join'?14000:8000)
    callbacks.set(seq,done)
-   send({seq,data}).catch(done)
+   send({seq,data},preferred).catch(done)
   })
  }
  return {waitReady,rpc,code,host,get connected(){return live},get stale(){return lastSeen>0&&Date.now()-lastSeen>22000},
-  close(){closed=true;live=false;client.end(true);for(const done of callbacks.values())done(Error('已退出房间'))}}
+  close(){closed=true;live=false;for(const c of clients)c.end(true);for(const done of callbacks.values())done(Error('已退出房间'))}}
 }
 let channel=null
 const linkFor=id=>publicBase+'#room='+id
 function roomMenu(){
  modal('好友联机','<p>红方主持对局，请保持页面打开。联机消息经公共中转加密传输。请只把邀请发给对手。</p>'+
- '<label>建房线路<select id="relay"><option value="0">线路一 · EMQX</option><option value="1">线路二 · HiveMQ</option></select></label>'+
+ '<label>建房线路<select id="relay"><option value="2">自动双线 · 推荐</option><option value="0">线路一 · EMQX</option><option value="1">线路二 · HiveMQ</option></select></label>'+
  btn('create','创建房间 · 执红','main')+
  '<p>已有邀请？粘贴链接或邀请码即可加入。</p><input id="roomCode" placeholder="好友的链接或邀请码" autocomplete="off">'+btn('bycode','加入房间 · 执黑'))
 }
